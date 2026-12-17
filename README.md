@@ -1,144 +1,158 @@
-<p align="center">
-  <img src="./assets/inference.svg" alt="Jacky Wu · AI Infra · LLM Inference / GPU Systems" width="100%" />
+<div align="center">
+
+<h1>Jacky Wu</h1>
+
+<p><strong>AI Infra · LLM 推理系统与 GPU 性能优化</strong></p>
+
+<p>
+  专注 <strong>CUDA / Triton 算子融合</strong>、<strong>低比特 KV Cache 量化</strong> 与 <strong>LLM 推理运行时优化</strong>，<br />
+  用可复现的基准测试、微观性能归因与边界条件分析，让有限显存承载更高并发并压缩 GPU 同步与数据搬运开销。
 </p>
 
-<p align="center">
-  <strong>大模型推理系统与 GPU 性能优化</strong><br />
-  我用 CUDA 和 Triton 优化推理算子，在 SGLang 中验证显存、吞吐与精度的取舍。
+<p>
+  <a href="#int8-kv-cache"><img src="https://img.shields.io/badge/Core_Project-INT8_KV_Cache-2563EB?style=flat-square" alt="INT8 KV Cache" /></a>
+  <a href="#llm-runtime-perf-opt"><img src="https://img.shields.io/badge/Runtime_Opt-CUDA_%2F_Triton_Suite-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="LLM Runtime Perf Opt" /></a>
+  <a href="#patchloop"><img src="https://img.shields.io/badge/Team_Project-PatchLoop_Agent-4F46E5?style=flat-square" alt="PatchLoop" /></a>
+  <a href="#tech-stack"><img src="https://img.shields.io/badge/Stack-Tech_%26_Principles-0F172A?style=flat-square" alt="Tech Stack" /></a>
 </p>
 
-<p align="center">
-  <a href="#int8-kv-cache">01　INT8 KV Cache</a>　·　
-  <a href="#llm-runtime-perf-opt">02　CUDA / Triton</a>　·　
-  <a href="#patchloop">03　PatchLoop</a>　·　
-  <a href="#tech-stack">技术栈</a>
-</p>
+</div>
+
+---
 
 ## 项目总览
 
-| 项目 | 我关注的问题 | 代表结果 |
+| 项目 | 方向与定位 | 核心实测结果 | 关键技术 |
+| :--- | :--- | :--- | :--- |
+| [**`int8-kv-cache`**](#int8-kv-cache) | SGLang INT8 KV Cache 量化与融合注意力（静态逐通道 + 动态逐头双路线） | KV 张量 **−50%** · 同预算离线吞吐 **+42.25%** · 服务峰值并发 **11 → 23** | `SGLang` `Triton` `Quantization` `Kineto` |
+| [**`llm-runtime-perf-opt`**](#llm-runtime-perf-opt) | LLM 推理运行时 5 组 GPU 微优化与数值校验套件 | Fused D2D **50.48×** · 同步消除 **2.25×** · MTP CUDA Graph **5.44–8.49×** + Overlap **−11.11%** | `CUDA C++` `Triton` `CUDA Graph` `Multi-Stream` |
+| [**`PatchLoop (7608)`**](#patchloop) | HKU COMP7608B 仓库级 Python 缺陷修复 Agent 系统与评测 | 检索 `recall@10 = 0.83` · 执行反馈下多智能体 SWE-bench Lite **47.8%** | `vLLM` `Multi-Agent` `Docker` `Git Worktree` |
+
+---
+
+<a id="int8-kv-cache"></a>
+
+## 01 · SGLang 中的 INT8 KV Cache
+
+[![Repo](https://img.shields.io/badge/GitHub-int8--kv--cache-181717?style=flat-square&logo=github)](https://github.com/jackwubupt-ops/int8-kv-cache)
+![SGLang](https://img.shields.io/badge/SGLang-2563EB?style=flat-square)
+![Triton](https://img.shields.io/badge/Triton-0F172A?style=flat-square&logo=nvidia&logoColor=76B900)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
+
+> 在 `Qwen2.5-7B-Instruct` 上将 **KV 数据张量显存减半（−50%）**：在固定缓冲预算下将 4 条长请求从两批合为一批，离线输出吞吐提升 **+42.25%**；在动态逐头服务化压测中将长上下文峰值并发从 **11 提升至 23**，输出吞吐提升 **+28.3%**。
+
+### 主线工作 · 静态逐通道量化（`main` · SGLang 0.5.4.post3 · RTX 4090）
+
+使用 64 条样本为每层、每个 KV 头的 K / V 分别校准逐通道量化步长，将 INT8 数据写入 SGLang 分页缓存；解码阶段通过 **Triton 将反量化融合进 64-token 分块注意力**（FP32 归约并复用逐层输出缓冲区）。
+
+**控制变量对照实验**（4 条请求，单请求 3,520 input / 64 output tokens；缓冲预算仅计 KV 与工作区，不含模型权重）：
+
+| 对照维度 | 原生 BF16 | 静态 INT8 | 变化 |
+| :--- | :---: | :---: | :---: |
+| 同为 14,848 逻辑槽位，仅计 KV 数据张量 | 812.055 MiB | 406.027 MiB | **−50.00%**（含工作区 −45.43%） |
+| 约 448 MiB 缓冲预算可容纳槽位 | 8,192 | 14,848 | **+81.25%** |
+| 固定 ~448 MiB 预算（允许合批变化） | 71.86 tok/s（2 批） | 102.21 tok/s（1 批） | **+42.25%** |
+| 两者均一次合批（同批开销对照） | 104.16 tok/s | 102.21 tok/s | −1.87% |
+
+- **微观性能归因**：基于 CUDA Events 与 Kineto 拆解解码初期耗时，融合内核将单层注意力（含 KV 写入）从 `110.39 μs` 降至 `91.58 μs`，但仍高于原生 BF16 的 `67.04 μs`——明确证实端到端吞吐收益来自 **显存减半带来的合批增益**，而非单算子提速。
+- **质量验证与使用边界**：
+  - SGLang 逐题对照：GSM8K 256 题抽样双方均答对 **233 / 256**；合成检索在 512 token（`50/50`）与 4,096 token（`48/50`）下持平。
+  - **边界提示**：在 8,064 token 合成精确检索中，BF16 为 `50/50`，INT8 为 `42/50`；对接近 8K 的高精度检索场景建议优先使用 BF16。
+- **可复现交付**：仓库提供 25 组脱敏实验数据、`SHA256SUMS.txt` 校验清单及零 GPU 依赖的离线校验脚本 `tools/verify.py`。
+
+<details>
+<summary><strong>展开查看：阶段一 · 动态逐头量化服务压测与量化粒度选型依据（phase-1）</strong></summary>
+
+<br />
+
+- **服务级集成（SGLang v0.5.12 · RTX 4090 D）**：提交 8 项 `sglang_patch` 改造缓存池及 Write / Decode / Extend Triton 融合核，按 `(token, head)` 动态计算 BF16 scale 并在寄存器内完成反量化。
+  - **容量与并发**：`--mem-fraction-static 0.85` 下 KV 容量从 `99,750` 增至 `196,433` tokens（**1.97×**）；128 条长请求（8,192 in / 512 out）压测峰值并发从 **11 → 23**，输出吞吐 **+28.3%**；在 `1024×256` / `4096×512` / `8192×512` 在线服务负载下输出吞吐分别提升 **+22.5% / +23.1% / +21.4%**。
+  - **长上下文 Decode 内核**：Batch 32 / 32K 上下文场景下，Decode 注意力耗时从 `2.377 ms` 降至 `1.380 ms`。
+  - **精度与根因分析**：全量 GSM8K（1,319 题）准确率由 `90.30%` 降至 `89.16%`，并定位了 SGLang 内置 FP8 KV 因 Key outlier 通道导致 GSM8K 跌至约 2% 的根因。
+- **粒度选型依据**：固定 BF16 生成历史对比 768 个解码位置，**静态逐通道相对 BF16 的平均 KL 散度比动态逐头低 74.9%**（两次系统测试硬件、引擎版本与调度配置不同，吞吐增幅均各自对照同环境 BF16）。
+
+</details>
+
+**快速直达**：[融合内核](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/modules/decode/src/profile/fusion.py) · [性能拆解](https://github.com/jackwubupt-ops/int8-kv-cache/tree/main/modules/decode) · [逐题评测](https://github.com/jackwubupt-ops/int8-kv-cache/tree/main/modules/quality) · [量化对比](https://github.com/jackwubupt-ops/int8-kv-cache/tree/main/modules/quantization) · [实验索引](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/evidence.md) · [结项报告](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/report.md) · [Phase-1 服务实现](https://github.com/jackwubupt-ops/int8-kv-cache/tree/phase-1/sglang_patch) · [压测报告](https://github.com/jackwubupt-ops/int8-kv-cache/blob/phase-1/docs/stage4-report.md)
+
+---
+
+<a id="llm-runtime-perf-opt"></a>
+
+## 02 · LLM 推理运行时性能优化套件
+
+[![Repo](https://img.shields.io/badge/GitHub-llm--runtime--perf--opt-181717?style=flat-square&logo=github)](https://github.com/jackwubupt-ops/llm-runtime-perf-opt)
+![CUDA C++](https://img.shields.io/badge/CUDA_C%2B%2B-76B900?style=flat-square&logo=nvidia&logoColor=white)
+![Triton](https://img.shields.io/badge/Triton-0F172A?style=flat-square&logo=nvidia&logoColor=76B900)
+![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
+![Tests](https://img.shields.io/badge/GPU_Tests-16_Passed-16A34A?style=flat-square)
+
+> 聚焦 LLM 推理运行时中的 **Kernel 启动开销、CPU-GPU 隐式同步、集合通信阻塞、MoE 流并行与推测解码串行依赖** 五类瓶颈，独立实现 CUDA C++ / Triton / CUDA Graph 优化模块，并通过 **16 项 GPU 数值等价测试** 验证正确性。
+
+实测平台：RTX 3070 Ti Laptop GPU（46 SM / 8 GB，CUDA 12.6）。
+
+| 模块 | 瓶颈与优化实现 | 实测收益与边界 | 源码 |
+| :--- | :--- | :--- | :---: |
+| **01 · Fused D2D Copy** | CUDA C++ 128-bit `float4` 融合核（三级分派：CUDA → Triton 2D → PyTorch）消除 O(N) Python 循环启动开销 | 256 × 16 KiB：`3.9725 → 0.0787 ms`（**50.48×**，bit-exact）<br />64 × 16 KiB：**19.31×** | [`fused_d2d`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/fused_d2d) |
+| **02 · Async AllGather** | 独立通信流利用 FIFO 顺序将 `allgather(async_op=True)` + 锁页 D2H 与独立计算重叠（含 NCCL 封装与单卡模拟） | 32 MB EP-8 重负载：`3.548 → 2.421 ms`（**1.47×**） | [`async_allgather`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/async_allgather) |
+| **03 · Sync Elimination** | 常驻 `pin_memory` + `non_blocking=True` 异步传输 + CUDA Event 延迟同步，消除 `.item()` 管线阻塞 | 30 步解码（4 MiB 元数据）：`60.71 → 26.93 ms`（**2.25×**，误差 `<1e-3`）<br />1 MiB 元数据：**1.42×** | [`sync_elimination`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/sync_elimination) |
+| **04 · Multi-Stream MoE** | 双流并行执行共享专家与路由专家（`wait_stream` / `record_stream` 保障显存安全），实测 SM/HBM 饱和边界 | 未饱和双分支 **1.53×** · 8 层 MoE `T=1` 时 **1.12×**<br />饱和边界 `T=16` 时 **0.99×**（无额外收益） | [`moe_multistream`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/moe_multistream) |
+| **05 · Speculative MTP=1** | `StaticKVCache` + `q_seq=2` 双分支 CUDA Graph 重放，与独立传输流异步回传验证结果重叠，拒绝时 O(1) 回滚 KV | CUDA Graph 加速 **5.44×–8.49×**<br />Overlap：Batch 4/16/32 **−7.65% / −9.76% / −11.11%**<br />Batch 1 因调度开销为 **+11.82%** | [`speculative_mtp`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/speculative_mtp) |
+
+**快速直达**：[技术报告](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/docs/technical-report.md) · [基准原始数据](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/benchmarks/results.json) · [单元测试](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/tests)
+
+---
+
+<a id="patchloop"></a>
+
+## 03 · PatchLoop · 仓库级 Python 缺陷修复系统（团队项目）
+
+[![Repo](https://img.shields.io/badge/GitHub-7608_PatchLoop-181717?style=flat-square&logo=github)](https://github.com/jackwubupt-ops/7608)
+![vLLM](https://img.shields.io/badge/vLLM-4F46E5?style=flat-square)
+![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)
+![Flask](https://img.shields.io/badge/Flask-000000?style=flat-square&logo=flask&logoColor=white)
+
+> 香港大学（HKU）COMP7608B 小组项目（基于 CodeNexus）：面向真实 Python 仓库的 Issue-to-Patch 自动缺陷修复助手，打通 **混合检索 → 多智能体修复 → 独立 Worktree / Docker 沙箱验证 → 维护者审阅闭环**，并在 SWE-bench Lite 上完成系统对照评测。
+
+- **检索与隔离架构**：融合 BM25、异常调用栈（traceback）与 Python AST 定义检索定位目标文件（`recall@10 = 0.83`），配合前置澄清检查过滤无效请求；所有候选补丁均经过 AST 语法校验，在独立 Git worktree 中 `git apply --check` 验证，并支持无网络降权 Docker 沙箱执行测试。
+- **人机协同流程**：通过 Flask Web UI 呈现修改差异与验证结果，支持维护者一键接受（导出补丁或提交至 `patchloop/<session>` 分支）、拒绝或发起最多 5 轮追问修正。
+- **推理部署与评测范围**：支持本地 vLLM 部署 `Qwen2.5-Coder-7B-Instruct` 与 DeepSeek API；在官方 SWE-bench Docker 评测框架上，围绕 23 道 SWE-bench Lite dev 任务完成 **3 轮重复对照实验**。
+
+<details>
+<summary><strong>展开查看：SWE-bench Lite 核心实验发现（架构对比 / 执行反馈 / 模型与推理预算边界）</strong></summary>
+
+<br />
+
+| 研究问题 | 实验对比 | 关键结论 |
 | :--- | :--- | :--- |
-| [**INT8 KV Cache**](https://github.com/jackwubupt-ops/int8-kv-cache) | 压缩缓存后，何时能提高吞吐？ | KV 数据量 **−50%**，同预算合批吞吐 **+42.25%** |
-| [**LLM Runtime**](https://github.com/jackwubupt-ops/llm-runtime-perf-opt) | 如何减少 GPU 等待和重复调度？ | 256 块融合拷贝 **50.48×**，异步传输基准 **2.25×** |
-| [**PatchLoop**](https://github.com/jackwubupt-ops/7608) · 团队 | 执行测试能否帮助智能体修复缺陷？ | 在 23 道开发集任务上，多智能体加入反馈后每轮解决 **11 道** |
-
-<a name="int8-kv-cache"></a>
-
-## 01　[SGLang 中的 INT8 KV Cache](https://github.com/jackwubupt-ops/int8-kv-cache)
-
-`Qwen2.5-7B-Instruct`　`SGLang`　`Triton`　`CUDA Events`　`Kineto`
-
-**静态逐通道量化**　我用 64 条样本，为每层、每个 KV 头的 K 和 V 分别校准逐通道量化步长，将 INT8 数据写入分页缓存。解码时，我把反量化融合进 64 token 分块注意力，使用 FP32 归约并复用逐层输出缓冲区。
-
-> **新增容量能减少批次时，吞吐收益最明显。** 在 RTX 4090 上，4 条请求各输入 3,520 个 token、输出 64 个 token。固定缓冲预算时，INT8 将两批合为一批。两种方案都能一次合批时，INT8 吞吐低 1.87%。
-
-| 对照条件 | 原生 BF16 | 静态 INT8 | 变化 |
-| :--- | ---: | ---: | ---: |
-| 14,848 个逻辑槽位，仅计 KV 张量 | 812.055 MiB | 406.027 MiB | **−50.00%** |
-| 约 448 MiB 缓冲预算下的槽位 | 8,192 | 14,848 | **+81.25%** |
-| 同预算离线吞吐 | 71.86 tok/s | 102.21 tok/s | **+42.25%** |
-| 同批量离线吞吐 | 104.16 tok/s | 102.21 tok/s | −1.87% |
-
-<sub>缓冲预算包含 KV、步长、工作区、临时区与输出缓冲，排除模型权重、激活和分配器。固定 14,848 个槽位并计入上述缓冲后，占用下降 45.43%。</sub>
-
-<details>
-<summary><strong>算子计时与质量验证</strong>　·　融合注意力、数学推理、长文检索</summary>
-
-我用 CUDA Events 分段计时，用 Kineto 采样内核。针对同样的 4 条长输入，另发生成 8 个 token 的请求，测量解码初期的单层注意力耗时（含 KV 写入）。
-
-| 分阶段还原 INT8 | 融合反量化 INT8 | 原生 BF16 |
-| ---: | ---: | ---: |
-| 110.39 μs | **91.58 μs** | 67.04 μs |
-
-与分阶段还原相比，融合使耗时降低 17.04%，但原生 BF16 仍更快。另测 4 条输入 3,072、输出 512 个 token 的请求时，INT8 每步耗时从 18.391 ms 增至 18.880 ms（+2.66%）。
-
-**质量边界**　SGLang 真实缓存路径下，GSM8K 抽样双方均答对 233/256 题，各有 3 题仅本方答对。合成检索在 512 和 4,096 token 时分别同为 50/50、48/50。在 8,064 token 时，BF16 答对 50/50，INT8 答对 42/50。对接近 8K 的精确检索，我建议优先使用 BF16。
-
-[逐题对照](https://github.com/jackwubupt-ops/int8-kv-cache/tree/main/modules/quality) · [解码计时](https://github.com/jackwubupt-ops/int8-kv-cache/tree/main/modules/decode) · [离线复核](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/reproduce.md)
+| **多智能体 vs 单智能体** | Planner–Coder–Reviewer (P-C-R) vs Single Agent（同预算：20 次调用、15k 输出 token、temp=0） | 解决率 `40.6%` vs `44.9%`（`p = 0.625` 无显著差异）；P-C-R 可应用补丁更多（`22.7` vs `19.7` / 23），代价为约 `3.9×` 输出 token 与 `1.7×` 耗时 |
+| **执行反馈价值** | 引入沙箱 `run_tests` 反馈 | P-C-R 解决率稳定提升至 **47.8%**（`11/11/11`，`+7.2 pt`，捕获 18 次回归并交回 Reviewer）；单智能体反而降至 `36.2%`（`−8.7 pt`） |
+| **小模型与推理深度边界** | 本地 `Qwen2.5-Coder-7B`；推理档位 `none / low / high / max` | 7B 模型可产出 `14/23` 可应用补丁但解决率为 `0/23`；拉高推理深度消耗约 `15×` token 与 `8×` 延迟，解决率（`40.6% / 42.0% / 37.7% / 46.4%`）无显著提升 |
 
 </details>
 
-<details>
-<summary><strong>动态逐头量化</strong>　·　服务峰值并发 11 → 23，输出吞吐 +28.3%</summary>
+**快速直达**：[Agent 核心实现](https://github.com/jackwubupt-ops/7608/tree/main/patchloop_task2) · [Web 审阅界面](https://github.com/jackwubupt-ops/7608/tree/main/patchloop_app) · [检索与仓库工具](https://github.com/jackwubupt-ops/7608/tree/main/utils)
 
-我在 SGLang 0.5.12 中改造缓存池与写入、Decode、Extend 内核，按 token 和 KV 头动态量化。RTX 4090 D 服务压测与上面的静态方案分别以各自环境的原生 BF16 为基线。
+---
 
-- **容量与调度**　固定显存比例为 0.85，KV 容量从 99,750 增至 196,433 个 token。同时提交 128 条长请求（8,192 输入、512 输出）时，峰值并发从 11 增至 23，输出吞吐提高 28.3%。
-- **长上下文内核**　批量 32、上下文 32,768 token 时，Decode 注意力耗时从 2.377 ms 降至 1.380 ms。
-- **量化选型**　全量 1,319 题 GSM8K 准确率从 90.30% 降至 89.16%。为进一步比较量化粒度，我另行固定 BF16 生成历史，对比 768 个解码位置。静态逐通道与动态逐头相对 BF16 的平均 KL 散度分别为 0.001109 和 0.004415，前者低约 74.9%。
-
-[服务实现](https://github.com/jackwubupt-ops/int8-kv-cache/tree/phase-1/sglang_patch) · [服务压测报告](https://github.com/jackwubupt-ops/int8-kv-cache/blob/phase-1/docs/stage4-report.md) · [量化对比](https://github.com/jackwubupt-ops/int8-kv-cache/tree/main/modules/quantization)
-
-</details>
-
-**查看实现**　[融合内核](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/modules/decode/src/profile/fusion.py) · [25 组实验数据](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/evidence.md) · [结项报告](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/report.md)
-
-<a name="llm-runtime-perf-opt"></a>
-
-## 02　[LLM 推理运行时优化](https://github.com/jackwubupt-ops/llm-runtime-perf-opt)
-
-`CUDA C++`　`Triton`　`CUDA Graph`　`Multi-Stream`
-
-我实现了五组优化，并用 16 项 GPU 测试检查数值正确性。下表是 RTX 3070 Ti Laptop GPU 上各自的微基准结果。
-
-| 源码 | 优化方法与测试条件 | 结果 |
-| :--- | :--- | :--- |
-| [KV 块拷贝](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/fused_d2d) | 融合 256 次 16 KiB 拷贝，替换 Python 逐块循环 | 3.9725 → 0.0787 ms，**50.48×** |
-| [异步传输](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/sync_elimination) | 锁页内存与延迟同步，30 步解码，每步 4 MiB 元数据 | 60.71 → 26.93 ms，**2.25×** |
-| [AllGather](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/async_allgather) | 独立流重叠通信与计算，32 MB 单卡模拟 | 3.548 → 2.421 ms，**1.47×** |
-| [多流 MoE](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/moe_multistream) | 8 层共享专家与路由专家双流并行 | 1 个 token 时 **1.12×**，16 个时 0.99× |
-| [MTP 推测解码](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/speculative_mtp) | CUDA Graph 下重叠草稿生成与验证结果回传，20 步 | 批量 32 耗时 **−11.11%**，批量 1 耗时 +11.82% |
-
-<details>
-<summary><strong>推测解码的两组基线</strong>　·　区分图重放与异步重叠的收益</summary>
-
-我使用小型目标模型与草稿模型，对比 Eager 串行、CUDA Graph 串行、CUDA Graph 加异步重叠三条路径。验证拒绝时回滚 KV 缓存。
-
-| 批量 | 图重放加速比，相对 Eager 串行 | 重叠后的耗时变化，相对图内串行 |
-| ---: | ---: | ---: |
-| 1 | 8.49× | +11.82% |
-| 4 | 6.95× | −7.65% |
-| 16 | 6.38× | −9.76% |
-| 32 | 5.44× | −11.11% |
-
-</details>
-
-**查看基准**　[技术报告](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/docs/technical-report.md) · [原始数据](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/benchmarks/results.json) · [数值测试](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/tests)
-
-<a name="patchloop"></a>
-
-## 03　[PatchLoop · Python 仓库缺陷修复](https://github.com/jackwubupt-ops/7608)
-
-`HKU COMP7608B · 团队项目`　`vLLM`　`Docker`　`Git Worktree`
-
-我参与开发了一个由维护者审核补丁的修复助手。团队结合 BM25、调用栈与符号定义定位代码，用 AST 检查语法，并在独立工作树中验证补丁。维护者可以在 Web 界面查看差异、运行 Docker 沙箱测试，再决定是否采纳。
-
-**执行反馈能帮助修复吗？** 在 SWE-bench Lite 开发集的 23 道任务上，团队使用 `deepseek-flash` 将每种配置重复运行三轮。加入测试反馈后，多智能体每轮都解决了 11 道题，平均解决率从 40.6% 升至 **47.8%**。按任务配对检验，差异未达到统计显著（p = 0.25）。
-
-<details>
-<summary><strong>团队评测明细</strong>　·　单智能体与 Planner / Coder / Reviewer 对照</summary>
-
-| 配置 | 无执行反馈 | 有执行反馈 |
-| :--- | ---: | ---: |
-| 单智能体 | 44.9% | 36.2% |
-| Planner / Coder / Reviewer | 40.6% | 47.8% |
-
-无执行反馈时，多智能体平均每轮产出 22.7 份可应用补丁，单智能体为 19.7 份。多智能体约消耗 3.9 倍输出 token 和 1.7 倍时间，任务解决率差异未达到统计显著（p = 0.625）。
-
-在早期 Qwen2.5-Coder-7B 试验中，检索 Recall@10 达到 0.83，多智能体产出 14 份可应用补丁，最终通过任务评测的为 0/23。
-
-</details>
-
-**查看项目**　[智能体](https://github.com/jackwubupt-ops/7608/tree/main/patchloop_task2) · [审核界面](https://github.com/jackwubupt-ops/7608/tree/main/patchloop_app) · [检索工具](https://github.com/jackwubupt-ops/7608/tree/main/utils) · [评测记录](https://github.com/jackwubupt-ops/7608/tree/main/final_results)
-
-<a name="tech-stack"></a>
+<a id="tech-stack"></a>
 
 ## 技术栈与工程习惯
 
-| 方向 | 常用工具 |
+| 领域 | 常用工具与技术 |
 | :--- | :--- |
-| GPU 编程与分析 | CUDA C++ · Triton · CUDA Events · Kineto |
-| 模型推理 | PyTorch · SGLang · Transformers · vLLM |
-| 工程与验证 | Python · C++ · Bash · pytest · Docker · Git Worktree |
+| **GPU 与底层算子** | ![CUDA](https://img.shields.io/badge/CUDA_C%2B%2B-76B900?style=flat-square&logo=nvidia&logoColor=white) ![Triton](https://img.shields.io/badge/Triton-0F172A?style=flat-square&logo=nvidia&logoColor=76B900) `CUDA Graph` `CUDA Events` `Kineto` `Multi-Stream` `NCCL` |
+| **大模型推理与框架** | ![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white) ![SGLang](https://img.shields.io/badge/SGLang-2563EB?style=flat-square) ![vLLM](https://img.shields.io/badge/vLLM-4F46E5?style=flat-square) `Transformers` `INT8 KV Quantization` `Speculative Decoding` |
+| **语言与工程工具** | ![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white) ![C++](https://img.shields.io/badge/C%2B%2B-00599C?style=flat-square&logo=cplusplus&logoColor=white) ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white) ![pytest](https://img.shields.io/badge/pytest-0A9EDC?style=flat-square&logo=pytest&logoColor=white) `Git Worktree` `Shell` `Flask` |
 
-我习惯先固定对照条件，再分别测量算子、解码和完整调用。报告里也保留性能退化的案例，方便判断哪些负载值得启用优化。
+**工程原则**：
+1. **先归因，再优化**：用 CUDA Events、Kineto 与控制变量对照拆解真实瓶颈，不把合批收益误判为算子加速。
+2. **明确收益边界**：完整记录负收益与硬件饱和场景（如 8K 精确检索精度回退、MoE 饱和拐点、Batch=1 调度开销），让选型结论经得起推敲。
+3. **数值可校验、实验可复现**：为所有底层优化补齐 GPU 数值等价测试与结构化基准数据，确保每个数字都能溯源到代码与日志。
+
+---
+
+<div align="center">
+  <sub>Welcome to explore the repositories above — issues, benchmarks, and technical discussions are always appreciated.</sub>
+</div>
