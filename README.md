@@ -6,28 +6,21 @@
 
 ## [INT8 KV Cache](https://github.com/jackwubupt-ops/int8-kv-cache) · Qwen2.5-7B-Instruct
 
-**动态逐头量化**让调度器在相同显存预算下接纳更多请求，长请求输出吞吐提升 **28.3%**。**静态逐通道量化**在固定槽位下将 KV 数据张量减半，离线组合吞吐下降 **0.83%**。两组实验的硬件、框架版本和负载不同，吞吐变化仅与各自的 BF16 基线比较。
+### Phase 1 · 动态逐头量化，提升长请求吞吐
 
-### 动态逐头量化 · SGLang 服务压测（阶段 4）
+我改造了 SGLang 的 KV 缓存池，用 Triton 在写入时按 token 和 KV 头量化，在 Decode 和 Extend 内核中按需反量化。固定显存预算后，KV 容量达到 BF16 的 **1.97 倍**。同时提交 128 个长请求（输入 8,192、输出 512 token）时，峰值并发从 11 增至 23，**输出吞吐提升 28.3%**。
 
-在 SGLang v0.5.12 中新增 INT8 内存池，为每个 token 的每个 KV 头动态计算量化步长。用 Triton 在写入时融合量化，在 decode 和 extend 时融合反量化。在 RTX 4090 D 上将静态显存比例固定为 0.85。
+但在全部 1,319 道 GSM8K 题上，准确率从 90.30% 降至 89.16%，未达到预设目标。观察到同一 KV 头内各通道的幅值差异后，我开始验证逐通道设置量化步长能否减小预测分布的偏差。
 
-- **容量与并发**　KV 容量从 99,750 增至 **196,433 token（1.97×）**。一次提交 128 条长请求（输入 8,192、输出 512 token）时，峰值同时运行的请求数从 **11 增至 23**。
-- **服务吞吐**　上述长请求的输出吞吐从 251.8 升至 **323.1 token/s（+28.3%）**。另外三组负载的输出吞吐提升 **21.4%–23.1%**。
-- **内核耗时**　批量 32、上下文 32,768 时，decode attention 耗时从 2.377 降至 **1.380 ms**。
-- **精度**　GSM8K 全部 1,319 题的准确率从 90.30% 降至 89.16%（McNemar p = 0.020），未达到预设精度目标。
+### Phase 2 · 静态逐通道量化，降低预测分布偏差
 
-[阶段 4 服务压测与精度报告](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/stage4-report.md)
+我固定 BF16 生成历史，在 768 个解码位置对比量化方案。改用静态逐通道量化后，相对 BF16 的平均 KL 散度从 0.004415 降至 0.001109，**降低约 74.9%**。静态方案能否恢复全量 GSM8K 准确率，仍需单独验证。
 
-### 静态逐通道量化 · 7B 离线实验（EXP20）
+随后我将逐通道反量化融入分块解码注意力，并复用输出缓冲区。固定 8,192 个槽位时，**KV 数据张量从 448 MiB 降至 224 MiB**。六组离线负载复测四轮，综合吞吐比原生 BF16 低 0.45%。
 
-在 RTX 4090 上使用 SGLang 0.5.4.post3 离线引擎，按层、KV 头和通道预先校准量化步长。将反量化融合到解码注意力中，直接读取 INT8 KV，预填充阶段仍还原为 BF16。
+Phase 1 允许调度器利用新增容量，Phase 2 固定缓存容量和批量。两组吞吐数据各自对比同环境的 BF16 基线。
 
-- **显存**　EXP20 固定 8,192 个逻辑槽位，KV 数据张量从 448.055 降至 **224.027 MiB（−50%）**。单独用 NVML 采样，工作进程显存最大观测值降低 **238–260 MiB**。
-- **离线吞吐**　覆盖 6 组负载、96 次计时，交换引擎和负载顺序复测。计入预填充和解码后，组合吞吐从 120.61 降至 **119.61 token/s（−0.83%）**。仅输入 1,920 token、批量 1 时，两种顺序下都更快。
-- **验证进度**　EXP20 状态为 `REVIEW`，短输入（128 token、批量 1）的快慢随测试顺序变化。EXP19 的 GSM8K 对照只覆盖 INT8 实现，尚缺同批题目的原生 BF16 精度对照。
-
-[7B 离线实验报告](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/research/int8kv_7b/docs/STAGE_REPORT.zh-CN.md) · [逐次计时](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/research/int8kv_7b/results/EXP20_trials.csv) · [数据复核与复现](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/research/int8kv_7b/README.md)
+[服务压测与精度对照](https://github.com/jackwubupt-ops/int8-kv-cache/blob/main/docs/stage4-report.md) · [量化方案对比与离线复测](https://github.com/jackwubupt-ops/int8-kv-cache#phase-2)
 
 ## [LLM 推理运行时优化](https://github.com/jackwubupt-ops/llm-runtime-perf-opt) · CUDA 与 Triton
 
