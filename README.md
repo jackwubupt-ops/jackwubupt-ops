@@ -5,13 +5,13 @@
 <p><strong>AI Infra · LLM 推理系统与 GPU 性能优化</strong></p>
 
 <p>
-  专注 <strong>CUDA / Triton 算子融合</strong>、<strong>低比特 KV Cache 量化</strong> 与 <strong>LLM 推理运行时优化</strong>，<br />
-  用可复现的基准测试、微观性能归因与边界条件分析，让有限显存承载更高并发并压缩 GPU 同步与数据搬运开销。
+  研究 <strong>CUDA 算子优化</strong>与 <strong>LLM 推理系统</strong>。<br />
+  用单算子基准分析访存与计算效率，用固定显存预算的对照实验评估 KV Cache 量化对并发和吞吐的影响。
 </p>
 
 <p>
   <a href="#int8-kv-cache"><img src="https://img.shields.io/badge/Core_Project-INT8_KV_Cache-2563EB?style=flat-square" alt="INT8 KV Cache" /></a>
-  <a href="#llm-runtime-perf-opt"><img src="https://img.shields.io/badge/Runtime_Opt-CUDA_%2F_Triton_Suite-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="LLM Runtime Perf Opt" /></a>
+  <a href="#cuda-kernels"><img src="https://img.shields.io/badge/CUDA-12_Forward_Operators-52830A?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA Kernels" /></a>
   <a href="#patchloop"><img src="https://img.shields.io/badge/Team_Project-PatchLoop_Agent-4F46E5?style=flat-square" alt="PatchLoop" /></a>
   <a href="#tech-stack"><img src="https://img.shields.io/badge/Stack-Tech_%26_Principles-0F172A?style=flat-square" alt="Tech Stack" /></a>
 </p>
@@ -25,7 +25,7 @@
 | 项目 | 方向与定位 | 核心实测结果 | 关键技术 |
 | :--- | :--- | :--- | :--- |
 | [**`int8-kv-cache`**](#int8-kv-cache) | SGLang INT8 KV Cache 量化与融合注意力（静态逐通道 + 动态逐头双路线） | KV 张量 **−50%** · 同预算离线吞吐 **+42.25%** · 服务峰值并发 **11 → 23** | `SGLang` `Triton` `Quantization` `Kineto` |
-| [**`llm-runtime-perf-opt`**](#llm-runtime-perf-opt) | LLM 推理运行时 5 组 GPU 微优化与数值校验套件 | Fused D2D **50.48×** · 同步消除 **2.25×** · MTP CUDA Graph **5.44–8.49×** + Overlap **−11.11%** | `CUDA C++` `Triton` `CUDA Graph` `Multi-Stream` |
+| [**CUDA 高性能算子**](#cuda-kernels) | 12 个前向算子，覆盖归约、归一化、激活、矩阵乘与融合 | RMSNorm **352.27 GB/s** · Tensor Core GEMM **27.22 TFLOP/s** · Bias + GELU **2.005×** | `CUDA C++` `Tensor Core` `NVRTC` `PyTorch` |
 | [**`PatchLoop (7608)`**](#patchloop) | HKU COMP7608B 仓库级 Python 缺陷修复 Agent 系统与评测 | 检索 `recall@10 = 0.83` · 执行反馈下多智能体 SWE-bench Lite **47.8%** | `vLLM` `Multi-Agent` `Docker` `Git Worktree` |
 
 ---
@@ -77,29 +77,33 @@
 
 ---
 
-<a id="llm-runtime-perf-opt"></a>
+<a id="cuda-kernels"></a>
 
-## 02 · LLM 推理运行时性能优化套件
+## 02 · CUDA 高性能算子开发与优化
 
-[![Repo](https://img.shields.io/badge/GitHub-llm--runtime--perf--opt-181717?style=flat-square&logo=github)](https://github.com/jackwubupt-ops/llm-runtime-perf-opt)
-![CUDA C++](https://img.shields.io/badge/CUDA_C%2B%2B-76B900?style=flat-square&logo=nvidia&logoColor=white)
-![Triton](https://img.shields.io/badge/Triton-0F172A?style=flat-square&logo=nvidia&logoColor=76B900)
-![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)
-![Tests](https://img.shields.io/badge/GPU_Tests-16_Passed-16A34A?style=flat-square)
+[**项目与复现说明**](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/cuda-kernels) · [CUDA C++ 源码](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/cuda-kernels/kernels.cu) · [测量脚本](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/cuda-kernels/bench.py) · [完整结果](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/cuda-kernels/reference/summary.csv) · [原始记录](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/cuda-kernels/reference)
 
-> 聚焦 LLM 推理运行时中的 **Kernel 启动开销、CPU-GPU 隐式同步、集合通信阻塞、MoE 流并行与推测解码串行依赖** 五类瓶颈，独立实现 CUDA C++ / Triton / CUDA Graph 优化模块，并通过 **16 项 GPU 数值等价测试** 验证正确性。
+在 **RTX 3070 Ti Laptop GPU** 上完成 12 个前向算子的开发与三轮基准测试，覆盖 Reduce Sum / Max、LayerNorm、RMSNorm、Softmax、GEMV、FC、GELU、SiLU 和三种融合算子。每轮包含 **113 组数值检查、78 组性能配置**。
 
-实测平台：RTX 3070 Ti Laptop GPU（46 SM / 8 GB，CUDA 12.6）。
+| 算子 | 实现要点 | PyTorch → CUDA | 加速比 |
+|:--|:--|--:|--:|
+| RMSNorm | Warp Shuffle、共享内存归约、`float4` 行内缓存 | 564.22 → 381.06 μs | **1.48×** |
+| LayerNorm | 缓存输入，计算均值与中心化平方差 | 563.19 → 382.85 μs | **1.47×** |
+| Residual Add + RMSNorm | 合并残差加法和归一化 | 1123.84 → 565.12 μs | **1.99×** |
+| Bias + GELU | 避免中间结果写回 | 754.56 → 376.42 μs | **2.005×** |
+| SiLU × Mul | 融合门控激活与逐元素乘法 | 942.21 → 554.86 μs | **1.70×** |
+| Tensor Core GEMM | 128 × 128 分块、异步加载、双缓冲 | 2258.43 → 2129.92 μs | **1.06×** |
 
-| 模块 | 瓶颈与优化实现 | 实测收益与边界 | 源码 |
-| :--- | :--- | :--- | :---: |
-| **01 · Fused D2D Copy** | CUDA C++ 128-bit `float4` 融合核（三级分派：CUDA → Triton 2D → PyTorch）消除 O(N) Python 循环启动开销 | 256 × 16 KiB：`3.9725 → 0.0787 ms`（**50.48×**，bit-exact）<br />64 × 16 KiB：**19.31×** | [`fused_d2d`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/fused_d2d) |
-| **02 · Async AllGather** | 独立通信流利用 FIFO 顺序将 `allgather(async_op=True)` + 锁页 D2H 与独立计算重叠（含 NCCL 封装与单卡模拟） | 32 MB EP-8 重负载：`3.548 → 2.421 ms`（**1.47×**） | [`async_allgather`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/async_allgather) |
-| **03 · Sync Elimination** | 常驻 `pin_memory` + `non_blocking=True` 异步传输 + CUDA Event 延迟同步，消除 `.item()` 管线阻塞 | 30 步解码（4 MiB 元数据）：`60.71 → 26.93 ms`（**2.25×**，误差 `<1e-3`）<br />1 MiB 元数据：**1.42×** | [`sync_elimination`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/sync_elimination) |
-| **04 · Multi-Stream MoE** | 双流并行执行共享专家与路由专家（`wait_stream` / `record_stream` 保障显存安全），实测 SM/HBM 饱和边界 | 未饱和双分支 **1.53×** · 8 层 MoE `T=1` 时 **1.12×**<br />饱和边界 `T=16` 时 **0.99×**（无额外收益） | [`moe_multistream`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/moe_multistream) |
-| **05 · Speculative MTP=1** | `StaticKVCache` + `q_seq=2` 双分支 CUDA Graph 重放，与独立传输流异步回传验证结果重叠，拒绝时 O(1) 回滚 KV | CUDA Graph 加速 **5.44×–8.49×**<br />Overlap：Batch 4/16/32 **−7.65% / −9.76% / −11.11%**<br />Batch 1 因调度开销为 **+11.82%** | [`speculative_mtp`](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/src/speculative_mtp) |
+前五项使用 4096 × 4096 FP32 输入，融合项与 PyTorch 分步表达式比较。GEMM 使用 3072 阶稠密方阵，FP16 输入、FP32 累加与输出。两边均用 CUDA Graph 回放和 CUDA Event 计时。
 
-**快速直达**：[技术报告](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/docs/technical-report.md) · [基准原始数据](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/benchmarks/results.json) · [单元测试](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/tree/main/tests)
+<details>
+<summary><strong>性能分析与适用范围</strong></summary>
+
+- **访存效率**　RMSNorm 从单线程逐行计算的 2406.53 μs 降至线程块协作归约的 523.01 μs，再通过向量化和行内缓存降至 381.06 μs。按输入、输出与权重的逻辑流量计算，有效带宽为 **352.27 GB/s**，占理论带宽的 **91.72%**。
+- **计算效率**　3072 阶 GEMM 使用 `cp.async`、`ldmatrix` 和 `mma.sync`，达到 **27.22 TFLOP/s**，约为对应精度稠密峰值的 **70.69%**。两项百分比均由计时和硬件规格估算。
+- **尺寸影响**　2048 阶 GEMM 相对 PyTorch 为 0.983×，4096 列 Softmax 为 0.996×。[离线校验脚本](https://github.com/jackwubupt-ops/llm-runtime-perf-opt/blob/main/cuda-kernels/verify_reference.py)可直接从三轮原始记录重建全部结果。
+
+</details>
 
 ---
 
@@ -142,14 +146,14 @@
 
 | 领域 | 常用工具与技术 |
 | :--- | :--- |
-| **GPU 与底层算子** | ![CUDA](https://img.shields.io/badge/CUDA_C%2B%2B-76B900?style=flat-square&logo=nvidia&logoColor=white) ![Triton](https://img.shields.io/badge/Triton-0F172A?style=flat-square&logo=nvidia&logoColor=76B900) `CUDA Graph` `CUDA Events` `Kineto` `Multi-Stream` `NCCL` |
+| **GPU 与底层算子** | ![CUDA](https://img.shields.io/badge/CUDA_C%2B%2B-76B900?style=flat-square&logo=nvidia&logoColor=white) ![Triton](https://img.shields.io/badge/Triton-0F172A?style=flat-square&logo=nvidia&logoColor=76B900) `Tensor Core` `NVRTC` `CUDA Graph` `CUDA Events` `Kineto` |
 | **大模型推理与框架** | ![PyTorch](https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white) ![SGLang](https://img.shields.io/badge/SGLang-2563EB?style=flat-square) ![vLLM](https://img.shields.io/badge/vLLM-4F46E5?style=flat-square) `Transformers` `INT8 KV Quantization` `Speculative Decoding` |
 | **语言与工程工具** | ![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white) ![C++](https://img.shields.io/badge/C%2B%2B-00599C?style=flat-square&logo=cplusplus&logoColor=white) ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white) ![pytest](https://img.shields.io/badge/pytest-0A9EDC?style=flat-square&logo=pytest&logoColor=white) `Git Worktree` `Shell` `Flask` |
 
 **工程原则**：
 1. **先归因，再优化**：用 CUDA Events、Kineto 与控制变量对照拆解真实瓶颈，不把合批收益误判为算子加速。
-2. **明确收益边界**：完整记录负收益与硬件饱和场景（如 8K 精确检索精度回退、MoE 饱和拐点、Batch=1 调度开销），让选型结论经得起推敲。
-3. **数值可校验、实验可复现**：为所有底层优化补齐 GPU 数值等价测试与结构化基准数据，确保每个数字都能溯源到代码与日志。
+2. **明确收益边界**　同时报告不同输入规模、精度和合批条件下的表现，保留慢于基线的测试结果。
+3. **可复现性**　保留原始计时、数值误差和测试环境，提供汇总脚本与数据校验入口。
 
 ---
 
